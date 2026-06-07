@@ -9,8 +9,9 @@ use std::{
     },
 };
 use tantivy::{
-    Document, Index, IndexReader, IndexWriter, TantivyDocument, Term, doc,
+    Document, Index, IndexReader, IndexWriter, TantivyDocument, Term,
     collector::{Count, TopDocs},
+    doc,
     query::{BooleanQuery, FuzzyTermQuery, Occur, Query, QueryParser},
     schema::{FAST, Field, INDEXED, STORED, STRING, Schema, TEXT},
 };
@@ -173,8 +174,7 @@ impl MailIndex {
         let mut must_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(terms.len());
         for term_text in terms {
             let distance = if term_text.len() <= 4 { 1 } else { 2 };
-            let mut should_clauses: Vec<(Occur, Box<dyn Query>)> =
-                Vec::with_capacity(fields.len());
+            let mut should_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(fields.len());
             for field in fields {
                 let term = Term::from_field_text(field, &term_text);
                 should_clauses.push((
@@ -271,6 +271,9 @@ mod tests {
 
     #[test]
     fn query_terms_lowercases_and_limits_noise() {
-        assert_eq!(query_terms("From: Alice, subjct"), vec!["from", "alice", "subjct"]);
+        assert_eq!(
+            query_terms("From: Alice, subjct"),
+            vec!["from", "alice", "subjct"]
+        );
     }
 }

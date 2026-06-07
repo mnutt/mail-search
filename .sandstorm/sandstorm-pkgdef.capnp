@@ -50,6 +50,7 @@ const pkgdef :Spk.PackageDefinition = (
   ],
 
   bridgeConfig = (
+    expectAppHooks = true,
     viewInfo = (
       permissions = [
         (
@@ -83,4 +84,3 @@ const myCommand :Spk.Manifest.Command = (
     (key = "SANDSTORM", value = "1"),
   ]
 );
-

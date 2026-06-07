@@ -63,4 +63,3 @@ fn strip_html(input: &str) -> String {
     }
     out
 }
-

@@ -29,7 +29,8 @@ resident database process.
 - Fuzzy search tokenizes the user's query into up to eight terms and requires
   each term to match at least one searchable field with edit distance 1 or 2.
 - Local development can ingest test messages with `POST /api/messages`.
-- Sandstorm subscription is designed around `mail-bridge`'s `MailFeed`
+- Sandstorm subscription is wired around `mail-bridge`'s `MailFeed`
   capability: request a `MailFeed`, claim it server-side, pass an
-  `EmailSendPort`, and index each delivered `EmailMessage`.
-
+  `EmailSendPort`, and index each delivered `EmailMessage`. The callback RPC
+  runs on a dedicated single-thread runtime so the exported receiver capability
+  stays alive after the HTTP claim request returns.

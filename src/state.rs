@@ -24,16 +24,14 @@ impl StateStore {
         if !self.path.exists() {
             return Ok(AppStateFile::default());
         }
-        let bytes = fs::read(&self.path)
-            .with_context(|| format!("read {}", self.path.display()))?;
-        serde_json::from_slice(&bytes)
-            .with_context(|| format!("parse {}", self.path.display()))
+        let bytes =
+            fs::read(&self.path).with_context(|| format!("read {}", self.path.display()))?;
+        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", self.path.display()))
     }
 
     pub fn save(&self, value: &AppStateFile) -> Result<()> {
         if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create {}", parent.display()))?;
+            fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
         }
         let tmp = self.path.with_extension("json.tmp");
         fs::write(&tmp, serde_json::to_vec_pretty(value)?)
@@ -43,4 +41,3 @@ impl StateStore {
         Ok(())
     }
 }
-

@@ -1,7 +1,5 @@
 .codex/skills/sandstorm-app-author/
 .claude/skills/sandstorm-app-author/
 /target/
-/.cargo/
-/.rustup/
 /.sandstorm/runtime/
 /sandstorm-files.list

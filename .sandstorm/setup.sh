@@ -23,10 +23,40 @@ set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 
 apt-get update
-apt-get install -qq curl build-essential pkg-config capnproto ca-certificates
+apt-get install -qq build-essential pkg-config capnproto ca-certificates curl
 
-if ! command -v cargo >/dev/null 2>&1; then
-  curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal
+export RUSTUP_HOME=/opt/rust/rustup
+export CARGO_HOME=/opt/rust/cargo
+
+if [[ ! -x /opt/rust/cargo/bin/rustup ]]; then
+  mkdir -p /opt/rust
+  curl https://sh.rustup.rs -sSf | sh -s -- -y --profile minimal --default-toolchain stable --no-modify-path
+else
+  /opt/rust/cargo/bin/rustup toolchain install stable
+  /opt/rust/cargo/bin/rustup default stable
 fi
+
+chmod -R a+rX /opt/rust
+
+cat >/usr/local/bin/cargo <<'EOF'
+#!/bin/sh
+export RUSTUP_HOME=/opt/rust/rustup
+exec /opt/rust/cargo/bin/cargo "$@"
+EOF
+
+cat >/usr/local/bin/rustc <<'EOF'
+#!/bin/sh
+export RUSTUP_HOME=/opt/rust/rustup
+exec /opt/rust/cargo/bin/rustc "$@"
+EOF
+
+cat >/usr/local/bin/rustup <<'EOF'
+#!/bin/sh
+export RUSTUP_HOME=/opt/rust/rustup
+export CARGO_HOME=/opt/rust/cargo
+exec /opt/rust/cargo/bin/rustup "$@"
+EOF
+
+chmod 0755 /usr/local/bin/cargo /usr/local/bin/rustc /usr/local/bin/rustup
 
 exit 0

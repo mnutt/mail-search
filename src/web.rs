@@ -11,13 +11,15 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::json;
-use std::sync::Arc;
+use std::sync::{Arc, atomic::Ordering};
 
 #[derive(Debug, Deserialize)]
 pub struct SearchParams {
     q: Option<String>,
     fuzzy: Option<String>,
     limit: Option<usize>,
+    #[serde(rename = "powerboxError")]
+    powerbox_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -41,15 +43,30 @@ pub fn router(context: Arc<AppContext>) -> Router {
         .with_state(context)
 }
 
-async fn index(State(context): State<Arc<AppContext>>, Query(params): Query<SearchParams>) -> Response {
+async fn index(
+    State(context): State<Arc<AppContext>>,
+    Query(params): Query<SearchParams>,
+) -> Response {
     let query = params.q.unwrap_or_default();
+    let powerbox_error = params.powerbox_error.unwrap_or_default();
     let fuzzy = params.fuzzy.as_deref() == Some("1") || params.fuzzy.as_deref() == Some("on");
     let results = if query.trim().is_empty() {
         None
     } else {
-        Some(context.index.search(query.trim(), fuzzy, params.limit.unwrap_or(25).min(100)))
+        Some(
+            context
+                .index
+                .search(query.trim(), fuzzy, params.limit.unwrap_or(25).min(100)),
+        )
     };
-    Html(render_index(&context, &query, fuzzy, results)).into_response()
+    Html(render_index(
+        &context,
+        &query,
+        fuzzy,
+        results,
+        &powerbox_error,
+    ))
+    .into_response()
 }
 
 async fn search_json(
@@ -84,8 +101,18 @@ async fn claim_powerbox(
             .get("x-sandstorm-session-id")
             .and_then(|value| value.to_str().ok())
             .ok_or_else(|| anyhow::anyhow!("missing X-Sandstorm-Session-Id"))?;
-        crate::sandstorm::claim_and_subscribe(context, session_id, &form.token).await?;
-        return Ok(Redirect::to("/?connected=1"));
+        return match crate::sandstorm::claim_and_subscribe(context.clone(), session_id, &form.token)
+            .await
+        {
+            Ok(()) => Ok(Redirect::to("/?connected=1")),
+            Err(error) => {
+                if let Ok(mut state) = context.state.load() {
+                    state.last_error = Some(format!("{error:#}"));
+                    let _ = context.state.save(&state);
+                }
+                Ok(Redirect::to("/"))
+            }
+        };
     }
 
     #[cfg(not(feature = "sandstorm"))]
@@ -104,13 +131,45 @@ fn render_index(
     query: &str,
     fuzzy: bool,
     results: Option<anyhow::Result<SearchResponse>>,
+    powerbox_error: &str,
 ) -> String {
     let stats = context.index.stats();
     let state = context.state.load().unwrap_or_default();
-    let status = if state.receiver_handle_token.is_some() {
+    let connected = context.subscription_active.load(Ordering::SeqCst);
+    let has_prior_subscription = state.feed_token.is_some()
+        || state.receiver_handle_token.is_some()
+        || state.subscribed_at_unix.is_some();
+    let status = if connected {
         "Connected"
+    } else if has_prior_subscription {
+        "Reconnect needed"
     } else {
         "Not connected"
+    };
+    let connection_notice = if connected {
+        r#"<div class="notice success">Mail Bridge is connected. New matching messages will be indexed automatically.</div>"#
+    } else if has_prior_subscription {
+        r#"<div class="notice warning">Mail Bridge was connected before, but the receiver is not active in this process. Reconnect Mail Bridge to resume indexing.</div>"#
+    } else {
+        ""
+    };
+    let powerbox_error = powerbox_error.trim();
+    let error_notice = if !powerbox_error.is_empty() {
+        format!(
+            r#"<div class="notice error">{}</div>"#,
+            escape(powerbox_error)
+        )
+    } else {
+        state
+            .last_error
+            .as_deref()
+            .map(|error| format!(r#"<div class="notice error">{}</div>"#, escape(error)))
+            .unwrap_or_default()
+    };
+    let connect_label = if connected || has_prior_subscription {
+        "Reconnect Mail Bridge"
+    } else {
+        "Connect Mail Bridge"
     };
 
     let result_html = match results {
@@ -240,6 +299,28 @@ fn render_index(
     .meta {{ font-size: 13px; color: color-mix(in srgb, CanvasText 58%, transparent); }}
     p {{ margin: 8px 0 0; max-width: 80ch; color: color-mix(in srgb, CanvasText 78%, transparent); }}
     .error {{ color: #b42318; }}
+    .notice {{
+      margin: 0 0 14px;
+      padding: 10px 12px;
+      border-radius: 6px;
+      font-size: 14px;
+      border: 1px solid color-mix(in srgb, CanvasText 16%, transparent);
+    }}
+    .notice.success {{
+      color: #05603a;
+      background: color-mix(in srgb, #12b76a 12%, Canvas);
+      border-color: color-mix(in srgb, #12b76a 28%, transparent);
+    }}
+    .notice.error {{
+      color: #b42318;
+      background: color-mix(in srgb, #f04438 10%, Canvas);
+      border-color: color-mix(in srgb, #f04438 28%, transparent);
+    }}
+    .notice.warning {{
+      color: #93370d;
+      background: color-mix(in srgb, #f79009 11%, Canvas);
+      border-color: color-mix(in srgb, #f79009 30%, transparent);
+    }}
     @media (max-width: 720px) {{
       main {{ padding: 16px; }}
       header, .toolbar {{ align-items: stretch; flex-direction: column; }}
@@ -254,6 +335,8 @@ fn render_index(
       <h1>Mail Search</h1>
       <div class="status"><span>{status}</span><span>{docs} messages</span><span>{pending} pending</span></div>
     </header>
+    {connection_notice}
+    {error_notice}
     <form class="search" method="get" action="/">
       <input type="search" name="q" value="{query}" autofocus>
       <label class="toggle"><input type="checkbox" name="fuzzy" value="1" {checked}> Fuzzy</label>
@@ -263,7 +346,7 @@ fn render_index(
       <div></div>
       <form class="powerbox" id="powerboxForm" method="post" action="/api/powerbox/claim">
         <input type="hidden" name="token" id="powerboxToken">
-        <button type="button" id="connectButton">Connect Mail Bridge</button>
+        <button type="button" id="connectButton">{connect_label}</button>
       </form>
     </div>
     {result_html}
@@ -278,7 +361,10 @@ fn render_index(
       const listener = (event) => {{
         if (!event.data || event.data.rpcId !== rpcId) return;
         window.removeEventListener("message", listener);
-        if (event.data.error) return;
+        if (event.data.error) {{
+          window.location = `/?powerboxError=${{encodeURIComponent(event.data.error)}}`;
+          return;
+        }}
         token.value = event.data.token;
         form.submit();
       }};
@@ -298,6 +384,9 @@ fn render_index(
         checked = if fuzzy { "checked" } else { "" },
         docs = stats.committed_docs,
         pending = stats.pending_docs,
+        connection_notice = connection_notice,
+        error_notice = error_notice,
+        connect_label = connect_label,
     )
 }
 
@@ -325,7 +414,7 @@ impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": self.0.to_string() })),
+            Json(json!({ "error": format!("{:#}", self.0) })),
         )
             .into_response()
     }

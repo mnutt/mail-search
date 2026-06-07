@@ -19,13 +19,8 @@ set -euo pipefail
 
 cd /opt/app
 
-export CARGO_HOME=/opt/app/.cargo
-export RUSTUP_HOME=/opt/app/.rustup
-if [[ -f "$HOME/.cargo/env" ]]; then
-  # shellcheck disable=SC1091
-  source "$HOME/.cargo/env"
-fi
-
+rustc --version
+cargo --version
 cargo build --release --features sandstorm
 
 mkdir -p .sandstorm/runtime/bin

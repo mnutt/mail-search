@@ -4,9 +4,11 @@ using Email = import "/sandstorm/email.capnp";
 using Util = import "/sandstorm/util.capnp";
 using Grain = import "/sandstorm/grain.capnp";
 
+interface PersistentEmailSendPort extends(Email.EmailSendPort, Grain.AppPersistent) {}
+
 interface MailFeed extends(Grain.AppPersistent) {
   addReceiver @0 (
-    port :Email.EmailSendPort,
+    port :PersistentEmailSendPort,
     filter :SubscriptionFilter
   ) -> (
     handle :Util.Handle
@@ -19,4 +21,3 @@ struct SubscriptionFilter {
   subjectContains @2 :Text;
   includeAttachments @3 :Bool;
 }
-

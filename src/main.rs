@@ -1,18 +1,66 @@
 mod models;
-mod search;
 #[cfg(feature = "sandstorm")]
 mod sandstorm;
+mod search;
 mod state;
 mod web;
 
+#[cfg(feature = "sandstorm")]
+pub mod activity_capnp {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/opt/sandstorm/latest/usr/include/sandstorm/activity_capnp.rs"
+    ));
+}
+#[cfg(feature = "sandstorm")]
+pub mod email_capnp {
+    include!(concat!(env!("OUT_DIR"), "/sandstorm/email_capnp.rs"));
+}
+#[cfg(feature = "sandstorm")]
+pub mod grain_capnp {
+    include!(concat!(env!("OUT_DIR"), "/sandstorm/grain_capnp.rs"));
+}
+#[cfg(feature = "sandstorm")]
+pub mod identity_capnp {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/opt/sandstorm/latest/usr/include/sandstorm/identity_capnp.rs"
+    ));
+}
+#[cfg(feature = "sandstorm")]
+pub mod mail_feed_capnp {
+    include!(concat!(env!("OUT_DIR"), "/capnp/mail_feed_capnp.rs"));
+}
+#[cfg(feature = "sandstorm")]
+pub mod powerbox_capnp {
+    include!(concat!(env!("OUT_DIR"), "/sandstorm/powerbox_capnp.rs"));
+}
+#[cfg(feature = "sandstorm")]
+pub mod sandstorm_http_bridge_capnp {
+    include!(concat!(
+        env!("OUT_DIR"),
+        "/opt/sandstorm/latest/usr/include/sandstorm/sandstorm_http_bridge_capnp.rs"
+    ));
+}
+#[cfg(feature = "sandstorm")]
+pub mod util_capnp {
+    include!(concat!(env!("OUT_DIR"), "/sandstorm/util_capnp.rs"));
+}
+
 use anyhow::{Context, Result};
 use search::MailIndex;
-use std::{env, net::SocketAddr, path::PathBuf, sync::Arc};
 use state::StateStore;
+use std::{
+    env,
+    net::SocketAddr,
+    path::PathBuf,
+    sync::{Arc, atomic::AtomicBool},
+};
 
 pub struct AppContext {
     pub index: MailIndex,
     pub state: StateStore,
+    pub subscription_active: AtomicBool,
     #[cfg(feature = "sandstorm")]
     pub sandstorm_api_socket: PathBuf,
 }
@@ -26,18 +74,33 @@ async fn main() -> Result<()> {
         )
         .init();
 
-    let data_dir = PathBuf::from(env::var("MAIL_SEARCH_DATA_DIR").unwrap_or_else(|_| "/tmp/mail-search".into()));
-    std::fs::create_dir_all(&data_dir)
-        .with_context(|| format!("create {}", data_dir.display()))?;
+    let data_dir = PathBuf::from(
+        env::var("MAIL_SEARCH_DATA_DIR").unwrap_or_else(|_| "/tmp/mail-search".into()),
+    );
+    std::fs::create_dir_all(&data_dir).with_context(|| format!("create {}", data_dir.display()))?;
 
     let context = Arc::new(AppContext {
         index: MailIndex::open(&data_dir.join("tantivy"))?,
         state: StateStore::new(data_dir.join("state.json")),
+        subscription_active: AtomicBool::new(false),
         #[cfg(feature = "sandstorm")]
         sandstorm_api_socket: PathBuf::from(
             env::var("MAIL_SEARCH_SANDSTORM_API").unwrap_or_else(|_| "/tmp/sandstorm-api".into()),
         ),
     });
+
+    #[cfg(feature = "sandstorm")]
+    match sandstorm::start_app_hooks(context.clone()).await {
+        Ok(()) => tracing::info!("exported Sandstorm AppHooks"),
+        Err(error) => tracing::warn!(%error, "could not export Sandstorm AppHooks"),
+    }
+
+    #[cfg(feature = "sandstorm")]
+    match sandstorm::restore_saved_subscription(context.clone()).await {
+        Ok(true) => tracing::info!("restored saved Mail Bridge subscription"),
+        Ok(false) => {}
+        Err(error) => tracing::warn!(%error, "could not restore saved Mail Bridge subscription"),
+    }
 
     let port: u16 = env::var("PORT")
         .ok()
@@ -60,4 +123,3 @@ async fn main() -> Result<()> {
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
-
