@@ -12,6 +12,8 @@ pub struct MailMessage {
     pub subject: String,
     pub text: String,
     pub html: String,
+    #[serde(default, alias = "attachment_text")]
+    pub attachments_text: String,
     pub attachment_count: u32,
 }
 

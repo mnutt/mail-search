@@ -39,6 +39,7 @@ struct Fields {
     to: Field,
     subject: Field,
     body: Field,
+    attachments_text: Field,
 }
 
 impl MailIndex {
@@ -48,8 +49,20 @@ impl MailIndex {
 
         let schema = schema();
         let index = match Index::open_in_dir(path) {
-            Ok(index) => index,
-            Err(_) => Index::create_in_dir(path, schema)
+            Ok(index) if Fields::from_schema(index.schema()).is_ok() => index,
+            Ok(_) => {
+                tracing::warn!(
+                    index_dir = %path.display(),
+                    "recreating incompatible Tantivy index schema"
+                );
+                std::fs::remove_dir_all(path)
+                    .with_context(|| format!("remove incompatible index {}", path.display()))?;
+                std::fs::create_dir_all(path)
+                    .with_context(|| format!("recreate index dir {}", path.display()))?;
+                Index::create_in_dir(path, schema.clone())
+                    .with_context(|| format!("create index in {}", path.display()))?
+            }
+            Err(_) => Index::create_in_dir(path, schema.clone())
                 .with_context(|| format!("create index in {}", path.display()))?,
         };
         let fields = Fields::from_schema(index.schema())?;
@@ -81,6 +94,7 @@ impl MailIndex {
             fields.to => to.as_str(),
             fields.subject => message.subject.as_str(),
             fields.body => body.as_str(),
+            fields.attachments_text => message.attachments_text.as_str(),
         );
 
         let mut writer = self
@@ -120,6 +134,7 @@ impl MailIndex {
                     self.inner.fields.from,
                     self.inner.fields.to,
                     self.inner.fields.body,
+                    self.inner.fields.attachments_text,
                 ],
             );
             Ok(parser.parse_query(raw_query)?.box_clone())
@@ -170,6 +185,7 @@ impl MailIndex {
             self.inner.fields.from,
             self.inner.fields.to,
             self.inner.fields.body,
+            self.inner.fields.attachments_text,
         ];
         let mut must_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(terms.len());
         for term_text in terms {
@@ -197,6 +213,7 @@ fn schema() -> Schema {
     builder.add_text_field("to", TEXT | STORED);
     builder.add_text_field("subject", TEXT | STORED);
     builder.add_text_field("body", TEXT);
+    builder.add_text_field("attachments_text", TEXT);
     builder.build()
 }
 
@@ -209,6 +226,7 @@ impl Fields {
             to: schema.get_field("to")?,
             subject: schema.get_field("subject")?,
             body: schema.get_field("body")?,
+            attachments_text: schema.get_field("attachments_text")?,
         })
     }
 }
@@ -268,6 +286,7 @@ fn first_u64(value: &Value, field: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn query_terms_lowercases_and_limits_noise() {
@@ -275,5 +294,42 @@ mod tests {
             query_terms("From: Alice, subjct"),
             vec!["from", "alice", "subjct"]
         );
+    }
+
+    #[test]
+    fn search_finds_attachment_text() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "mail-search-attachment-test-{}-{nanos}",
+            std::process::id()
+        ));
+
+        let index = MailIndex::open(&path).unwrap();
+        index
+            .add_message(&MailMessage {
+                message_id: "attachment-only".to_string(),
+                date_ns: 1,
+                from: "alice@example.test".to_string(),
+                to: vec!["bob@example.test".to_string()],
+                cc: Vec::new(),
+                bcc: Vec::new(),
+                reply_to: String::new(),
+                subject: "Quarterly report".to_string(),
+                text: "See attached.".to_string(),
+                html: String::new(),
+                attachments_text: "needlefromattachment".to_string(),
+                attachment_count: 1,
+            })
+            .unwrap();
+
+        let response = index.search("needlefromattachment", false, 10).unwrap();
+        assert_eq!(response.count, 1);
+        assert_eq!(response.hits[0].message_id, "attachment-only");
+
+        drop(index);
+        let _ = std::fs::remove_dir_all(path);
     }
 }

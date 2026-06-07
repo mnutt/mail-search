@@ -24,8 +24,14 @@ resident database process.
 - The schema stores only display metadata (`message_id`, `date_ns`, `from`,
   `to`, and `subject`). The body is indexed but not stored, keeping disk usage
   lower for large mailboxes.
+- Attachments are requested from `mail-bridge`, but only derived text is
+  indexed. Raw attachment bytes are not stored. Text-like attachments are
+  decoded directly with a 256 KiB per-attachment cap. Rich document extraction
+  through Extractous is available behind the `attachment-extraction` feature and
+  is capped at 2 MiB of input per attachment plus 1 MiB of indexed attachment
+  text per message.
 - Normal search uses Tantivy's query parser across subject, sender, recipients,
-  and body.
+  body, and extracted attachment text.
 - Fuzzy search tokenizes the user's query into up to eight terms and requires
   each term to match at least one searchable field with edit distance 1 or 2.
 - Local development can ingest test messages with `POST /api/messages`.

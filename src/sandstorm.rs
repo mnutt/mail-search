@@ -4,7 +4,10 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use futures::AsyncReadExt;
+#[cfg(feature = "attachment-extraction")]
+use std::io::Read;
 use std::{
+    borrow::Cow,
     path::PathBuf,
     rc::Rc,
     sync::{Arc, atomic::Ordering},
@@ -18,6 +21,11 @@ type BridgeClient = sandstorm_http_bridge_capnp::sandstorm_http_bridge::Client;
 type SandstormApiClient = grain_capnp::sandstorm_api::Client<capnp::any_pointer::Owned>;
 
 const RECEIVER_OBJECT_ID: &str = "mail-search:receiver";
+const MAX_INDEXED_ATTACHMENTS_PER_MESSAGE: u32 = 16;
+const MAX_ATTACHMENT_BYTES_INDEXED: usize = 256 * 1024;
+#[cfg(feature = "attachment-extraction")]
+const MAX_ATTACHMENT_BYTES_EXTRACTED: usize = 2 * 1024 * 1024;
+const MAX_ATTACHMENT_TEXT_BYTES_PER_MESSAGE: usize = 1024 * 1024;
 
 enum SubscriptionRequest {
     Claim {
@@ -226,7 +234,7 @@ async fn add_receiver(
         filter.set_to_contains("");
         filter.set_from_contains("");
         filter.set_subject_contains("");
-        filter.set_include_attachments(false);
+        filter.set_include_attachments(true);
     }
 
     let add_response = add_request
@@ -500,6 +508,9 @@ fn mail_message_from_reader(
 ) -> Result<MailMessage> {
     let message_id = text_or_empty(message.get_message_id());
     let fallback_id = format!("sandstorm-{}", message.get_date());
+    let attachments = message.get_attachments()?;
+    let attachment_count = attachments.len() as u32;
+    let attachments_text = attachments_text_from_reader(attachments);
 
     Ok(MailMessage {
         message_id: if message_id.is_empty() {
@@ -516,8 +527,204 @@ fn mail_message_from_reader(
         subject: text_or_empty(message.get_subject()),
         text: text_or_empty(message.get_text()),
         html: text_or_empty(message.get_html()),
-        attachment_count: message.get_attachments()?.len() as u32,
+        attachments_text,
+        attachment_count,
     })
+}
+
+fn attachments_text_from_reader(
+    attachments: capnp::struct_list::Reader<'_, email_capnp::email_attachment::Owned>,
+) -> String {
+    let mut out = String::new();
+    let count = attachments.len().min(MAX_INDEXED_ATTACHMENTS_PER_MESSAGE);
+
+    for index in 0..count {
+        if out.len() >= MAX_ATTACHMENT_TEXT_BYTES_PER_MESSAGE {
+            break;
+        }
+
+        let attachment = attachments.get(index);
+        let content_type = text_or_empty(attachment.get_content_type());
+        if !should_index_attachment_content_type(&content_type) {
+            continue;
+        }
+
+        let content_disposition = text_or_empty(attachment.get_content_disposition());
+        let content_id = text_or_empty(attachment.get_content_id());
+        push_bounded_attachment_text(&mut out, &content_type);
+        push_bounded_attachment_text(&mut out, &content_disposition);
+        push_bounded_attachment_text(&mut out, &content_id);
+
+        let Ok(content) = attachment.get_content() else {
+            continue;
+        };
+        if let Some(text) = attachment_content_text(&content_type, content) {
+            push_bounded_attachment_text(&mut out, &text);
+        }
+    }
+
+    out
+}
+
+fn attachment_content_text<'a>(content_type: &str, content: &'a [u8]) -> Option<Cow<'a, str>> {
+    if is_text_like_content_type(content_type) {
+        let byte_len = content.len().min(MAX_ATTACHMENT_BYTES_INDEXED);
+        return Some(String::from_utf8_lossy(&content[..byte_len]));
+    }
+
+    #[cfg(feature = "attachment-extraction")]
+    {
+        if is_extractable_document_content_type(content_type) {
+            return extract_document_attachment_text(content)
+                .map(Cow::Owned)
+                .inspect_err(|error| tracing::warn!(%error, "attachment text extraction failed"))
+                .ok();
+        }
+    }
+
+    None
+}
+
+fn should_index_attachment_content_type(content_type: &str) -> bool {
+    is_text_like_content_type(content_type) || is_extractable_attachment_content_type(content_type)
+}
+
+#[cfg(feature = "attachment-extraction")]
+fn is_extractable_attachment_content_type(content_type: &str) -> bool {
+    is_extractable_document_content_type(content_type)
+}
+
+#[cfg(not(feature = "attachment-extraction"))]
+fn is_extractable_attachment_content_type(_content_type: &str) -> bool {
+    false
+}
+
+fn is_text_like_content_type(content_type: &str) -> bool {
+    let mime = normalized_mime(content_type);
+
+    mime.starts_with("text/")
+        || matches!(
+            mime.as_str(),
+            "application/json"
+                | "application/ld+json"
+                | "application/xml"
+                | "application/xhtml+xml"
+                | "application/csv"
+                | "application/javascript"
+                | "application/x-javascript"
+                | "application/rtf"
+        )
+        || mime.ends_with("+json")
+        || mime.ends_with("+xml")
+}
+
+#[cfg(feature = "attachment-extraction")]
+fn is_extractable_document_content_type(content_type: &str) -> bool {
+    let mime = normalized_mime(content_type);
+
+    matches!(
+        mime.as_str(),
+        "application/pdf"
+            | "application/msword"
+            | "application/vnd.ms-excel"
+            | "application/vnd.ms-powerpoint"
+            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+            | "application/vnd.oasis.opendocument.text"
+            | "application/vnd.oasis.opendocument.spreadsheet"
+            | "application/vnd.oasis.opendocument.presentation"
+            | "application/epub+zip"
+    )
+}
+
+fn normalized_mime(content_type: &str) -> String {
+    content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+}
+
+#[cfg(feature = "attachment-extraction")]
+fn extract_document_attachment_text(content: &[u8]) -> Result<String> {
+    let byte_len = content.len().min(MAX_ATTACHMENT_BYTES_EXTRACTED);
+    let extractor = extractous::Extractor::new();
+    let (mut stream, _metadata) = extractor
+        .extract_bytes(&content[..byte_len])
+        .context("extract attachment bytes with Extractous")?;
+
+    let mut out = Vec::new();
+    let mut buffer = [0_u8; 8192];
+    while out.len() < MAX_ATTACHMENT_TEXT_BYTES_PER_MESSAGE {
+        let read = stream
+            .read(&mut buffer)
+            .context("read Extractous attachment stream")?;
+        if read == 0 {
+            break;
+        }
+
+        let remaining = MAX_ATTACHMENT_TEXT_BYTES_PER_MESSAGE - out.len();
+        out.extend_from_slice(&buffer[..read.min(remaining)]);
+    }
+
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn push_bounded_attachment_text(out: &mut String, value: &str) {
+    let value = value.trim();
+    if value.is_empty() || out.len() >= MAX_ATTACHMENT_TEXT_BYTES_PER_MESSAGE {
+        return;
+    }
+
+    if !out.is_empty() {
+        out.push('\n');
+    }
+
+    let remaining = MAX_ATTACHMENT_TEXT_BYTES_PER_MESSAGE.saturating_sub(out.len());
+    if value.len() <= remaining {
+        out.push_str(value);
+        return;
+    }
+
+    let end = value
+        .char_indices()
+        .map(|(index, _)| index)
+        .take_while(|index| *index <= remaining)
+        .last()
+        .unwrap_or(0);
+    out.push_str(&value[..end]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_like_attachments_are_indexable() {
+        assert!(should_index_attachment_content_type(
+            "text/plain; charset=utf-8"
+        ));
+        assert!(should_index_attachment_content_type(
+            "application/activity+json"
+        ));
+    }
+
+    #[test]
+    #[cfg(feature = "attachment-extraction")]
+    fn rich_documents_are_indexable_with_attachment_extraction() {
+        assert!(should_index_attachment_content_type("application/pdf"));
+        assert!(should_index_attachment_content_type(
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        ));
+    }
+
+    #[test]
+    #[cfg(not(feature = "attachment-extraction"))]
+    fn rich_documents_are_skipped_without_attachment_extraction() {
+        assert!(!should_index_attachment_content_type("application/pdf"));
+    }
 }
 
 fn address_list_to_strings(
