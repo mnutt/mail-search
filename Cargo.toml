@@ -1,0 +1,26 @@
+[package]
+name = "mail-search"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+default = []
+sandstorm = ["capnp", "capnp-rpc", "capnp-futures", "dep:capnpc", "futures", "tokio-util"]
+
+[dependencies]
+anyhow = "1.0"
+axum = { version = "0.7", features = ["macros"] }
+capnp = { version = "0.25", optional = true }
+capnp-futures = { version = "0.25", optional = true }
+capnp-rpc = { version = "0.25", optional = true }
+futures = { version = "0.3", optional = true }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tantivy = "0.26.1"
+tokio = { version = "1", features = ["fs", "macros", "net", "rt-multi-thread", "signal"] }
+tokio-util = { version = "0.7", features = ["compat"], optional = true }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+[build-dependencies]
+capnpc = { version = "0.25", optional = true }
