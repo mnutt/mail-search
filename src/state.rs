@@ -2,11 +2,24 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{fs, path::PathBuf};
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubscriptionStartPreference {
+    #[default]
+    FromNow,
+    FromBeginning,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct AppStateFile {
     pub feed_token: Option<Vec<u8>>,
+    pub mail_store_token: Option<Vec<u8>>,
     pub receiver_handle_token: Option<Vec<u8>>,
     pub subscribed_at_unix: Option<i64>,
+    #[serde(default)]
+    pub include_attachments: bool,
+    #[serde(default)]
+    pub subscription_start: SubscriptionStartPreference,
     pub last_error: Option<String>,
 }
 

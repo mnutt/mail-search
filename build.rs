@@ -7,7 +7,6 @@ fn main() {
         capnpc::CompilerCommand::new()
             .import_path(&sandstorm_include)
             .file("capnp/mail-feed.capnp")
-            .file(format!("{sandstorm_include}/sandstorm/email.capnp"))
             .file(format!("{sandstorm_include}/sandstorm/activity.capnp"))
             .file(format!("{sandstorm_include}/sandstorm/grain.capnp"))
             .file(format!("{sandstorm_include}/sandstorm/identity.capnp"))

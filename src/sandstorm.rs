@@ -1,13 +1,12 @@
 use crate::{
-    AppContext, email_capnp, grain_capnp, mail_feed_capnp, models::MailMessage,
+    AppContext, grain_capnp, mail_feed_capnp,
+    models::{AttachmentMetadata, MailMessage, StoredMailMessage},
     sandstorm_http_bridge_capnp,
+    state::SubscriptionStartPreference,
 };
 use anyhow::{Context, Result};
 use futures::AsyncReadExt;
-#[cfg(feature = "attachment-extraction")]
-use std::io::Read;
 use std::{
-    borrow::Cow,
     path::PathBuf,
     rc::Rc,
     sync::{Arc, atomic::Ordering},
@@ -22,19 +21,27 @@ type SandstormApiClient = grain_capnp::sandstorm_api::Client<capnp::any_pointer:
 
 const RECEIVER_OBJECT_ID: &str = "mail-search:receiver";
 const MAX_INDEXED_ATTACHMENTS_PER_MESSAGE: u32 = 16;
-const MAX_ATTACHMENT_BYTES_INDEXED: usize = 256 * 1024;
-#[cfg(feature = "attachment-extraction")]
-const MAX_ATTACHMENT_BYTES_EXTRACTED: usize = 2 * 1024 * 1024;
 const MAX_ATTACHMENT_TEXT_BYTES_PER_MESSAGE: usize = 1024 * 1024;
 
 enum SubscriptionRequest {
     Claim {
         session_id: String,
-        request_token: String,
+        feed_request_token: String,
+        store_request_token: Option<String>,
+        include_attachments: bool,
+        start: SubscriptionStartPreference,
     },
     Restore {
         feed_token: Vec<u8>,
+        include_attachments: bool,
+        start: SubscriptionStartPreference,
     },
+}
+
+struct StoredMessageRequest {
+    store_token: Vec<u8>,
+    message_key: Option<String>,
+    sequence: Option<u64>,
 }
 
 pub async fn start_app_hooks(context: Arc<AppContext>) -> Result<()> {
@@ -56,12 +63,18 @@ pub async fn start_app_hooks(context: Arc<AppContext>) -> Result<()> {
 pub async fn claim_and_subscribe(
     context: Arc<AppContext>,
     session_id: &str,
-    request_token: &str,
+    feed_request_token: &str,
+    store_request_token: Option<&str>,
+    include_attachments: bool,
+    start: SubscriptionStartPreference,
 ) -> Result<()> {
     let (tx, rx) = tokio::sync::oneshot::channel::<std::result::Result<(), String>>();
     let request = SubscriptionRequest::Claim {
         session_id: session_id.to_string(),
-        request_token: request_token.to_string(),
+        feed_request_token: feed_request_token.to_string(),
+        store_request_token: store_request_token.map(ToOwned::to_owned),
+        include_attachments,
+        start,
     };
     let socket = context.sandstorm_api_socket.clone();
 
@@ -77,14 +90,50 @@ pub async fn claim_and_subscribe(
         .map_err(anyhow::Error::msg)
 }
 
+pub async fn fetch_stored_message(
+    context: Arc<AppContext>,
+    message_key: Option<String>,
+    sequence: Option<u64>,
+) -> Result<StoredMailMessage> {
+    let state = context.state.load()?;
+    let Some(store_token) = state.mail_store_token else {
+        anyhow::bail!("MailStore is not connected. Reconnect Mail Bridge to grant message reads.");
+    };
+
+    let (tx, rx) =
+        tokio::sync::oneshot::channel::<std::result::Result<StoredMailMessage, String>>();
+    let socket = context.sandstorm_api_socket.clone();
+    let request = StoredMessageRequest {
+        store_token,
+        message_key,
+        sequence,
+    };
+
+    thread::Builder::new()
+        .name("mail-search-sandstorm-mail-store".to_string())
+        .spawn(move || {
+            run_mail_store_thread(context, socket, request, tx);
+        })
+        .context("start Sandstorm MailStore thread")?;
+
+    rx.await
+        .context("Sandstorm MailStore thread exited before reporting status")?
+        .map_err(anyhow::Error::msg)
+}
+
 pub async fn restore_saved_subscription(context: Arc<AppContext>) -> Result<bool> {
-    let Some(feed_token) = context.state.load()?.feed_token else {
+    let state = context.state.load()?;
+    let Some(feed_token) = state.feed_token else {
         return Ok(false);
     };
 
     let (tx, rx) = tokio::sync::oneshot::channel::<std::result::Result<(), String>>();
     let socket = context.sandstorm_api_socket.clone();
-    let request = SubscriptionRequest::Restore { feed_token };
+    let request = SubscriptionRequest::Restore {
+        feed_token,
+        include_attachments: state.include_attachments,
+        start: restored_subscription_start(),
+    };
 
     thread::Builder::new()
         .name("mail-search-sandstorm-restore".to_string())
@@ -156,13 +205,35 @@ fn run_subscription_thread(
         let result = match request {
             SubscriptionRequest::Claim {
                 session_id,
-                request_token,
+                feed_request_token,
+                store_request_token,
+                include_attachments,
+                start,
             } => {
-                connect_claim_and_subscribe(context.clone(), socket, &session_id, &request_token)
-                    .await
+                connect_claim_and_subscribe(
+                    context.clone(),
+                    socket,
+                    &session_id,
+                    &feed_request_token,
+                    store_request_token.as_deref(),
+                    include_attachments,
+                    start,
+                )
+                .await
             }
-            SubscriptionRequest::Restore { feed_token } => {
-                connect_restore_and_subscribe(context.clone(), socket, &feed_token).await
+            SubscriptionRequest::Restore {
+                feed_token,
+                include_attachments,
+                start,
+            } => {
+                connect_restore_and_subscribe(
+                    context.clone(),
+                    socket,
+                    &feed_token,
+                    include_attachments,
+                    start,
+                )
+                .await
             }
         };
 
@@ -185,36 +256,131 @@ fn run_subscription_thread(
     });
 }
 
+fn run_mail_store_thread(
+    context: Arc<AppContext>,
+    socket: PathBuf,
+    request: StoredMessageRequest,
+    ready: tokio::sync::oneshot::Sender<std::result::Result<StoredMailMessage, String>>,
+) {
+    let runtime = runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .context("create Sandstorm MailStore runtime");
+    let runtime = match runtime {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            let _ = ready.send(Err(error.to_string()));
+            return;
+        }
+    };
+    let local = LocalSet::new();
+
+    local.block_on(&runtime, async move {
+        let result = connect_restore_and_fetch_message(context, socket, request).await;
+        let _ = ready.send(result.map_err(|error| format!("{error:#}")));
+    });
+}
+
 async fn connect_claim_and_subscribe(
     context: Arc<AppContext>,
     socket: PathBuf,
     session_id: &str,
-    request_token: &str,
+    feed_request_token: &str,
+    store_request_token: Option<&str>,
+    include_attachments: bool,
+    start: SubscriptionStartPreference,
 ) -> Result<()> {
     let bridge = connect_bridge(context.clone(), socket).await?;
     let api = get_sandstorm_api(&bridge).await?;
     let session = get_session_context(&bridge, session_id).await?;
-    let feed = claim_mail_feed(&session, request_token).await?;
+    let feed = claim_mail_feed(&session, feed_request_token).await?;
 
     let feed_token = save_capability(&api, "Mail Search source feed", feed.clone().client.hook)
         .await
         .ok();
+    let store_token = if let Some(token) = store_request_token {
+        let store = claim_mail_store(&session, token).await?;
+        validate_mail_store(&store).await?;
+        Some(
+            save_capability(&api, "Mail Search message store", store.client.hook)
+                .await
+                .context("save MailStore capability")?,
+        )
+    } else {
+        None
+    };
 
-    add_receiver(context, &api, feed, feed_token).await?;
+    add_receiver(
+        context,
+        &api,
+        feed,
+        feed_token,
+        store_token,
+        include_attachments,
+        start,
+    )
+    .await?;
     tracing::info!("Mail Bridge feed subscription is active");
     Ok(())
+}
+
+async fn connect_restore_and_fetch_message(
+    context: Arc<AppContext>,
+    socket: PathBuf,
+    request: StoredMessageRequest,
+) -> Result<StoredMailMessage> {
+    let bridge = connect_bridge(context, socket).await?;
+    let api = get_sandstorm_api(&bridge).await?;
+    let store = restore_mail_store(&api, &request.store_token).await?;
+
+    if let Some(sequence) = request.sequence {
+        let mut store_request = store.get_message_by_sequence_request();
+        store_request.get().set_sequence(sequence);
+        let response = store_request
+            .send()
+            .promise
+            .await
+            .context("call MailStore.getMessageBySequence")?;
+        let message = response.get()?.get_message()?;
+        return stored_mail_message_from_reader(message);
+    }
+
+    if let Some(message_key) = request.message_key.filter(|key| !key.trim().is_empty()) {
+        let mut store_request = store.get_message_request();
+        store_request.get().set_message_key(&message_key);
+        let response = store_request
+            .send()
+            .promise
+            .await
+            .context("call MailStore.getMessage")?;
+        let message = response.get()?.get_message()?;
+        return stored_mail_message_from_reader(message);
+    }
+
+    anyhow::bail!("message view requires a messageKey or sequence");
 }
 
 async fn connect_restore_and_subscribe(
     context: Arc<AppContext>,
     socket: PathBuf,
     feed_token: &[u8],
+    include_attachments: bool,
+    start: SubscriptionStartPreference,
 ) -> Result<()> {
     let bridge = connect_bridge(context.clone(), socket).await?;
     let api = get_sandstorm_api(&bridge).await?;
     let feed = restore_mail_feed(&api, feed_token).await?;
 
-    add_receiver(context, &api, feed, Some(feed_token.to_vec())).await?;
+    add_receiver(
+        context,
+        &api,
+        feed,
+        Some(feed_token.to_vec()),
+        None,
+        include_attachments,
+        start,
+    )
+    .await?;
     tracing::info!("restored Mail Bridge feed subscription");
     Ok(())
 }
@@ -224,17 +390,23 @@ async fn add_receiver(
     api: &SandstormApiClient,
     feed: mail_feed_capnp::mail_feed::Client,
     feed_token: Option<Vec<u8>>,
+    store_token: Option<Vec<u8>>,
+    include_attachments: bool,
+    start: SubscriptionStartPreference,
 ) -> Result<()> {
-    let receiver = new_email_receiver_client(&context);
+    let receiver = new_mail_event_receiver_client(&context);
     let mut add_request = feed.add_receiver_request();
     {
         let mut params = add_request.get();
         params.set_port(receiver);
-        let mut filter = params.init_filter();
+        let mut request = params.init_request();
+        request.set_start(subscription_start_to_capnp(start));
+        request.set_payload(mail_feed_capnp::DeliveryPayload::MetadataAndText);
+        let mut filter = request.init_filter();
         filter.set_to_contains("");
         filter.set_from_contains("");
         filter.set_subject_contains("");
-        filter.set_include_attachments(true);
+        filter.set_include_attachments(include_attachments);
     }
 
     let add_response = add_request
@@ -249,6 +421,7 @@ async fn add_receiver(
 
     let mut state = context.state.load()?;
     let previous_feed_token = state.feed_token.clone();
+    let previous_store_token = state.mail_store_token.clone();
     let previous_receiver_handle_token = state.receiver_handle_token.clone();
 
     if let Some(token) = feed_token {
@@ -261,6 +434,16 @@ async fn add_receiver(
         }
         state.feed_token = Some(token);
     }
+    if let Some(token) = store_token {
+        if previous_store_token.as_deref() != Some(token.as_slice()) {
+            if let Some(previous_token) = previous_store_token.as_deref() {
+                if let Err(error) = drop_capability(api, previous_token).await {
+                    tracing::warn!(%error, "could not drop previous MailStore token");
+                }
+            }
+        }
+        state.mail_store_token = Some(token);
+    }
     if let Some(token) = receiver_handle_token {
         if previous_receiver_handle_token.as_deref() != Some(token.as_slice()) {
             if let Some(previous_token) = previous_receiver_handle_token.as_deref() {
@@ -272,11 +455,34 @@ async fn add_receiver(
         state.receiver_handle_token = Some(token);
     }
     state.subscribed_at_unix = Some(now_unix_seconds());
+    state.include_attachments = include_attachments;
+    state.subscription_start = saved_subscription_start_after_add_receiver(start);
     state.last_error = None;
     context.state.save(&state)?;
     context.subscription_active.store(true, Ordering::SeqCst);
 
     Ok(())
+}
+
+fn subscription_start_to_capnp(
+    start: SubscriptionStartPreference,
+) -> mail_feed_capnp::SubscriptionStart {
+    match start {
+        SubscriptionStartPreference::FromNow => mail_feed_capnp::SubscriptionStart::FromNow,
+        SubscriptionStartPreference::FromBeginning => {
+            mail_feed_capnp::SubscriptionStart::FromBeginning
+        }
+    }
+}
+
+fn restored_subscription_start() -> SubscriptionStartPreference {
+    SubscriptionStartPreference::FromNow
+}
+
+fn saved_subscription_start_after_add_receiver(
+    _requested_start: SubscriptionStartPreference,
+) -> SubscriptionStartPreference {
+    SubscriptionStartPreference::FromNow
 }
 
 async fn connect_bridge(context: Arc<AppContext>, socket: PathBuf) -> Result<BridgeClient> {
@@ -353,6 +559,30 @@ async fn claim_mail_feed(
         .context("claimed capability is not MailFeed")
 }
 
+async fn claim_mail_store(
+    session: &grain_capnp::session_context::Client,
+    request_token: &str,
+) -> Result<mail_feed_capnp::mail_store::Client> {
+    let mut request = session.claim_request_request();
+    {
+        let mut params = request.get();
+        params.set_request_token(request_token);
+        let mut required_permissions = params.init_required_permissions(1);
+        required_permissions.set(0, true);
+    }
+
+    let response = request
+        .send()
+        .promise
+        .await
+        .context("claim MailStore Powerbox request")?;
+    let results = response.get()?;
+    results
+        .get_cap()
+        .get_as_capability::<mail_feed_capnp::mail_store::Client>()
+        .context("claimed capability is not MailStore")
+}
+
 async fn restore_mail_feed(
     api: &SandstormApiClient,
     feed_token: &[u8],
@@ -369,6 +599,39 @@ async fn restore_mail_feed(
         .get_cap()
         .get_as_capability::<mail_feed_capnp::mail_feed::Client>()
         .context("restored capability is not MailFeed")
+}
+
+async fn restore_mail_store(
+    api: &SandstormApiClient,
+    store_token: &[u8],
+) -> Result<mail_feed_capnp::mail_store::Client> {
+    let mut request = api.restore_request();
+    request.get().set_token(store_token);
+    let response = request
+        .send()
+        .promise
+        .await
+        .context("restore saved MailStore")?;
+    response
+        .get()?
+        .get_cap()
+        .get_as_capability::<mail_feed_capnp::mail_store::Client>()
+        .context("restored capability is not MailStore")
+}
+
+async fn validate_mail_store(store: &mail_feed_capnp::mail_store::Client) -> Result<()> {
+    let mut request = store.get_message_by_sequence_request();
+    request.get().set_sequence(u64::MAX);
+    match request.send().promise.await {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let message = error.to_string();
+            if message.contains("CAPNP-TS107") || message.contains("Method not implemented") {
+                anyhow::bail!("claimed MailStore does not implement getMessageBySequence");
+            }
+            Ok(())
+        }
+    }
 }
 
 async fn save_capability(
@@ -399,14 +662,14 @@ async fn drop_capability(api: &SandstormApiClient, token: &[u8]) -> Result<()> {
 }
 
 #[derive(Clone)]
-struct EmailReceiver {
+struct MailEventReceiver {
     index: crate::search::MailIndex,
 }
 
-fn new_email_receiver_client(
+fn new_mail_event_receiver_client(
     context: &AppContext,
-) -> mail_feed_capnp::persistent_email_send_port::Client {
-    capnp_rpc::new_client(EmailReceiver {
+) -> mail_feed_capnp::persistent_mail_event_port::Client {
+    capnp_rpc::new_client(MailEventReceiver {
         index: context.index.clone(),
     })
 }
@@ -437,8 +700,8 @@ impl sandstorm_http_bridge_capnp::app_hooks::Server<capnp::any_pointer::Owned>
             )));
         }
 
-        let receiver: mail_feed_capnp::persistent_email_send_port::Client =
-            capnp_rpc::new_client(EmailReceiver {
+        let receiver: mail_feed_capnp::persistent_mail_event_port::Client =
+            capnp_rpc::new_client(MailEventReceiver {
                 index: self.index.clone(),
             });
         results
@@ -457,34 +720,30 @@ impl sandstorm_http_bridge_capnp::app_hooks::Server<capnp::any_pointer::Owned>
     }
 }
 
-impl mail_feed_capnp::persistent_email_send_port::Server for EmailReceiver {}
+impl mail_feed_capnp::persistent_mail_event_port::Server for MailEventReceiver {}
 
-impl email_capnp::email_send_port::Server for EmailReceiver {
-    async fn send(
+impl mail_feed_capnp::mail_event_port::Server for MailEventReceiver {
+    async fn deliver(
         self: Rc<Self>,
-        params: email_capnp::email_send_port::SendParams,
-        _results: email_capnp::email_send_port::SendResults,
+        params: mail_feed_capnp::mail_event_port::DeliverParams,
+        _results: mail_feed_capnp::mail_event_port::DeliverResults,
     ) -> std::result::Result<(), capnp::Error> {
-        let message = params.get()?.get_email()?;
-        let message = mail_message_from_reader(message)
+        let event = params.get()?.get_event()?;
+        let message = mail_message_from_event(event)
             .map_err(|error| capnp::Error::failed(error.to_string()))?;
         self.index
             .add_message(&message)
             .map_err(|error| capnp::Error::failed(error.to_string()))?;
-        tracing::info!(message_id = %message.message_id, "indexed delivered mail message");
-        Ok(())
-    }
-
-    async fn hint_address(
-        self: Rc<Self>,
-        _params: email_capnp::email_send_port::HintAddressParams,
-        _results: email_capnp::email_send_port::HintAddressResults,
-    ) -> std::result::Result<(), capnp::Error> {
+        tracing::debug!(
+            message_key = %message.message_key,
+            sequence = message.sequence,
+            "indexed delivered mail event"
+        );
         Ok(())
     }
 }
 
-impl grain_capnp::app_persistent::Server<capnp::any_pointer::Owned> for EmailReceiver {
+impl grain_capnp::app_persistent::Server<capnp::any_pointer::Owned> for MailEventReceiver {
     async fn save(
         self: Rc<Self>,
         _params: grain_capnp::app_persistent::SaveParams<capnp::any_pointer::Owned>,
@@ -503,37 +762,71 @@ impl grain_capnp::app_persistent::Server<capnp::any_pointer::Owned> for EmailRec
     }
 }
 
-fn mail_message_from_reader(
-    message: email_capnp::email_message::Reader<'_>,
+fn mail_message_from_event(event: mail_feed_capnp::mail_event::Reader<'_>) -> Result<MailMessage> {
+    let metadata = event.get_metadata()?;
+    mail_message_from_parts(
+        metadata,
+        text_or_empty(event.get_text()),
+        text_or_empty(event.get_html()),
+        event.get_attachments()?,
+    )
+}
+
+fn stored_mail_message_from_reader(
+    stored: mail_feed_capnp::stored_message::Reader<'_>,
+) -> Result<StoredMailMessage> {
+    let metadata = stored.get_metadata()?;
+    let attachments = stored.get_attachments()?;
+    Ok(StoredMailMessage {
+        message: mail_message_from_parts(
+            metadata,
+            text_or_empty(stored.get_text()),
+            text_or_empty(stored.get_html()),
+            attachments,
+        )?,
+        attachments: attachment_metadata_from_reader(attachments),
+    })
+}
+
+fn mail_message_from_parts(
+    metadata: mail_feed_capnp::message_metadata::Reader<'_>,
+    text: String,
+    html: String,
+    attachments: capnp::struct_list::Reader<'_, mail_feed_capnp::attachment_metadata::Owned>,
 ) -> Result<MailMessage> {
-    let message_id = text_or_empty(message.get_message_id());
-    let fallback_id = format!("sandstorm-{}", message.get_date());
-    let attachments = message.get_attachments()?;
-    let attachment_count = attachments.len() as u32;
-    let attachments_text = attachments_text_from_reader(attachments);
+    let message_key = text_or_empty(metadata.get_message_key());
+    let message_id = text_or_empty(metadata.get_message_id());
+    let sequence = metadata.get_sequence();
+    let fallback_id = if !message_key.is_empty() {
+        message_key.clone()
+    } else {
+        format!("mail-bridge-sequence-{sequence}")
+    };
 
     Ok(MailMessage {
+        message_key,
+        sequence,
         message_id: if message_id.is_empty() {
             fallback_id
         } else {
             message_id
         },
-        date_ns: message.get_date(),
-        from: address_to_string(message.get_from()?),
-        to: address_list_to_strings(message.get_to()?),
-        cc: address_list_to_strings(message.get_cc()?),
-        bcc: address_list_to_strings(message.get_bcc()?),
-        reply_to: address_to_string(message.get_reply_to()?),
-        subject: text_or_empty(message.get_subject()),
-        text: text_or_empty(message.get_text()),
-        html: text_or_empty(message.get_html()),
-        attachments_text,
-        attachment_count,
+        date_ns: parse_rfc3339_ns(&text_or_empty(metadata.get_received_at())).unwrap_or_default(),
+        from: address_list_to_strings(metadata.get_from()?).join(", "),
+        to: address_list_to_strings(metadata.get_to()?),
+        cc: address_list_to_strings(metadata.get_cc()?),
+        bcc: address_list_to_strings(metadata.get_bcc()?),
+        reply_to: address_list_to_strings(metadata.get_reply_to()?).join(", "),
+        subject: text_or_empty(metadata.get_subject()),
+        text,
+        html,
+        attachments_text: attachment_metadata_text_from_reader(attachments),
+        attachment_count: metadata.get_attachment_count(),
     })
 }
 
-fn attachments_text_from_reader(
-    attachments: capnp::struct_list::Reader<'_, email_capnp::email_attachment::Owned>,
+fn attachment_metadata_text_from_reader(
+    attachments: capnp::struct_list::Reader<'_, mail_feed_capnp::attachment_metadata::Owned>,
 ) -> String {
     let mut out = String::new();
     let count = attachments.len().min(MAX_INDEXED_ATTACHMENTS_PER_MESSAGE);
@@ -545,131 +838,37 @@ fn attachments_text_from_reader(
 
         let attachment = attachments.get(index);
         let content_type = text_or_empty(attachment.get_content_type());
-        if !should_index_attachment_content_type(&content_type) {
-            continue;
-        }
-
-        let content_disposition = text_or_empty(attachment.get_content_disposition());
+        let filename = text_or_empty(attachment.get_filename());
         let content_id = text_or_empty(attachment.get_content_id());
+        let checksum = text_or_empty(attachment.get_checksum());
+        let attachment_id = text_or_empty(attachment.get_id());
+        push_bounded_attachment_text(&mut out, &filename);
         push_bounded_attachment_text(&mut out, &content_type);
-        push_bounded_attachment_text(&mut out, &content_disposition);
         push_bounded_attachment_text(&mut out, &content_id);
-
-        let Ok(content) = attachment.get_content() else {
-            continue;
-        };
-        if let Some(text) = attachment_content_text(&content_type, content) {
-            push_bounded_attachment_text(&mut out, &text);
-        }
+        push_bounded_attachment_text(&mut out, &checksum);
+        push_bounded_attachment_text(&mut out, &attachment_id);
     }
 
     out
 }
 
-fn attachment_content_text<'a>(content_type: &str, content: &'a [u8]) -> Option<Cow<'a, str>> {
-    if is_text_like_content_type(content_type) {
-        let byte_len = content.len().min(MAX_ATTACHMENT_BYTES_INDEXED);
-        return Some(String::from_utf8_lossy(&content[..byte_len]));
-    }
-
-    #[cfg(feature = "attachment-extraction")]
-    {
-        if is_extractable_document_content_type(content_type) {
-            return extract_document_attachment_text(content)
-                .map(Cow::Owned)
-                .inspect_err(|error| tracing::warn!(%error, "attachment text extraction failed"))
-                .ok();
-        }
-    }
-
-    None
-}
-
-fn should_index_attachment_content_type(content_type: &str) -> bool {
-    is_text_like_content_type(content_type) || is_extractable_attachment_content_type(content_type)
-}
-
-#[cfg(feature = "attachment-extraction")]
-fn is_extractable_attachment_content_type(content_type: &str) -> bool {
-    is_extractable_document_content_type(content_type)
-}
-
-#[cfg(not(feature = "attachment-extraction"))]
-fn is_extractable_attachment_content_type(_content_type: &str) -> bool {
-    false
-}
-
-fn is_text_like_content_type(content_type: &str) -> bool {
-    let mime = normalized_mime(content_type);
-
-    mime.starts_with("text/")
-        || matches!(
-            mime.as_str(),
-            "application/json"
-                | "application/ld+json"
-                | "application/xml"
-                | "application/xhtml+xml"
-                | "application/csv"
-                | "application/javascript"
-                | "application/x-javascript"
-                | "application/rtf"
-        )
-        || mime.ends_with("+json")
-        || mime.ends_with("+xml")
-}
-
-#[cfg(feature = "attachment-extraction")]
-fn is_extractable_document_content_type(content_type: &str) -> bool {
-    let mime = normalized_mime(content_type);
-
-    matches!(
-        mime.as_str(),
-        "application/pdf"
-            | "application/msword"
-            | "application/vnd.ms-excel"
-            | "application/vnd.ms-powerpoint"
-            | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-            | "application/vnd.openxmlformats-officedocument.presentationml.presentation"
-            | "application/vnd.oasis.opendocument.text"
-            | "application/vnd.oasis.opendocument.spreadsheet"
-            | "application/vnd.oasis.opendocument.presentation"
-            | "application/epub+zip"
-    )
-}
-
-fn normalized_mime(content_type: &str) -> String {
-    content_type
-        .split(';')
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase()
-}
-
-#[cfg(feature = "attachment-extraction")]
-fn extract_document_attachment_text(content: &[u8]) -> Result<String> {
-    let byte_len = content.len().min(MAX_ATTACHMENT_BYTES_EXTRACTED);
-    let extractor = extractous::Extractor::new();
-    let (mut stream, _metadata) = extractor
-        .extract_bytes(&content[..byte_len])
-        .context("extract attachment bytes with Extractous")?;
-
-    let mut out = Vec::new();
-    let mut buffer = [0_u8; 8192];
-    while out.len() < MAX_ATTACHMENT_TEXT_BYTES_PER_MESSAGE {
-        let read = stream
-            .read(&mut buffer)
-            .context("read Extractous attachment stream")?;
-        if read == 0 {
-            break;
-        }
-
-        let remaining = MAX_ATTACHMENT_TEXT_BYTES_PER_MESSAGE - out.len();
-        out.extend_from_slice(&buffer[..read.min(remaining)]);
-    }
-
-    Ok(String::from_utf8_lossy(&out).into_owned())
+fn attachment_metadata_from_reader(
+    attachments: capnp::struct_list::Reader<'_, mail_feed_capnp::attachment_metadata::Owned>,
+) -> Vec<AttachmentMetadata> {
+    (0..attachments.len())
+        .map(|index| {
+            let attachment = attachments.get(index);
+            AttachmentMetadata {
+                id: text_or_empty(attachment.get_id()),
+                index: attachment.get_index(),
+                filename: text_or_empty(attachment.get_filename()),
+                content_type: text_or_empty(attachment.get_content_type()),
+                content_id: text_or_empty(attachment.get_content_id()),
+                size: attachment.get_size(),
+                checksum: text_or_empty(attachment.get_checksum()),
+            }
+        })
+        .collect()
 }
 
 fn push_bounded_attachment_text(out: &mut String, value: &str) {
@@ -702,33 +901,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn text_like_attachments_are_indexable() {
-        assert!(should_index_attachment_content_type(
-            "text/plain; charset=utf-8"
-        ));
-        assert!(should_index_attachment_content_type(
-            "application/activity+json"
-        ));
+    fn restore_never_requests_historical_backfill() {
+        assert_eq!(
+            restored_subscription_start(),
+            SubscriptionStartPreference::FromNow
+        );
     }
 
     #[test]
-    #[cfg(feature = "attachment-extraction")]
-    fn rich_documents_are_indexable_with_attachment_extraction() {
-        assert!(should_index_attachment_content_type("application/pdf"));
-        assert!(should_index_attachment_content_type(
-            "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
-        ));
+    fn historical_backfill_request_is_saved_as_from_now_after_subscribe() {
+        assert_eq!(
+            saved_subscription_start_after_add_receiver(SubscriptionStartPreference::FromBeginning),
+            SubscriptionStartPreference::FromNow
+        );
     }
 
     #[test]
-    #[cfg(not(feature = "attachment-extraction"))]
-    fn rich_documents_are_skipped_without_attachment_extraction() {
-        assert!(!should_index_attachment_content_type("application/pdf"));
+    fn parses_provider_received_at_timestamp() {
+        assert_eq!(
+            parse_rfc3339_ns("1970-01-01T00:00:01.123456789Z"),
+            Some(1_123_456_789)
+        );
+        assert_eq!(
+            parse_rfc3339_ns("1970-01-02T00:00:00.5Z"),
+            Some(86_400_500_000_000)
+        );
+        assert_eq!(parse_rfc3339_ns("1970-01-01T00:00:01+00:00"), None);
     }
 }
 
 fn address_list_to_strings(
-    list: capnp::struct_list::Reader<'_, email_capnp::email_address::Owned>,
+    list: capnp::struct_list::Reader<'_, mail_feed_capnp::stored_email_address::Owned>,
 ) -> Vec<String> {
     (0..list.len())
         .map(|index| address_to_string(list.get(index)))
@@ -736,7 +939,7 @@ fn address_list_to_strings(
         .collect()
 }
 
-fn address_to_string(address: email_capnp::email_address::Reader<'_>) -> String {
+fn address_to_string(address: mail_feed_capnp::stored_email_address::Reader<'_>) -> String {
     let name = text_or_empty(address.get_name());
     let email = text_or_empty(address.get_address());
     match (name.is_empty(), email.is_empty()) {
@@ -752,6 +955,55 @@ fn text_or_empty(result: capnp::Result<capnp::text::Reader<'_>>) -> String {
         .ok()
         .and_then(|value| value.to_string().ok())
         .unwrap_or_default()
+}
+
+fn parse_rfc3339_ns(value: &str) -> Option<i64> {
+    let value = value.trim();
+    let value = value.strip_suffix('Z')?;
+    let (date, time) = value.split_once('T')?;
+    let mut date_parts = date.split('-');
+    let year = date_parts.next()?.parse::<i64>().ok()?;
+    let month = date_parts.next()?.parse::<i64>().ok()?;
+    let day = date_parts.next()?.parse::<i64>().ok()?;
+
+    let mut time_parts = time.split(':');
+    let hour = time_parts.next()?.parse::<i64>().ok()?;
+    let minute = time_parts.next()?.parse::<i64>().ok()?;
+    let second_part = time_parts.next()?;
+    let (second_text, fraction_text) = second_part
+        .split_once('.')
+        .map_or((second_part, ""), |(seconds, fraction)| (seconds, fraction));
+    let second = second_text.parse::<i64>().ok()?;
+    let mut nanos_text = fraction_text
+        .chars()
+        .take_while(|ch| ch.is_ascii_digit())
+        .take(9)
+        .collect::<String>();
+    while nanos_text.len() < 9 {
+        nanos_text.push('0');
+    }
+    let nanos = if nanos_text.is_empty() {
+        0
+    } else {
+        nanos_text.parse::<i64>().ok()?
+    };
+
+    let days = days_from_civil(year, month, day)?;
+    Some((((days * 24 + hour) * 60 + minute) * 60 + second).checked_mul(1_000_000_000)? + nanos)
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> Option<i64> {
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 }.div_euclid(400);
+    let yoe = year - era * 400;
+    let month_adjusted = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * month_adjusted + 2).div_euclid(5) + day - 1;
+    let doe = yoe * 365 + yoe.div_euclid(4) - yoe.div_euclid(100) + doy;
+    Some(era * 146_097 + doe - 719_468)
 }
 
 fn now_unix_seconds() -> i64 {

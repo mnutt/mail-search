@@ -13,10 +13,6 @@ pub mod activity_capnp {
     ));
 }
 #[cfg(feature = "sandstorm")]
-pub mod email_capnp {
-    include!(concat!(env!("OUT_DIR"), "/sandstorm/email_capnp.rs"));
-}
-#[cfg(feature = "sandstorm")]
 pub mod grain_capnp {
     include!(concat!(env!("OUT_DIR"), "/sandstorm/grain_capnp.rs"));
 }
@@ -55,7 +51,9 @@ use std::{
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
+    time::Duration,
 };
+use tokio::time::MissedTickBehavior;
 
 pub struct AppContext {
     pub index: MailIndex,
@@ -88,6 +86,8 @@ async fn main() -> Result<()> {
             env::var("MAIL_SEARCH_SANDSTORM_API").unwrap_or_else(|_| "/tmp/sandstorm-api".into()),
         ),
     });
+
+    tokio::spawn(index_commit_loop(context.index.clone()));
 
     #[cfg(feature = "sandstorm")]
     match sandstorm::start_app_hooks(context.clone()).await {
@@ -122,4 +122,18 @@ async fn main() -> Result<()> {
 
 async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
+}
+
+async fn index_commit_loop(index: MailIndex) {
+    let mut interval = tokio::time::interval(Duration::from_secs(5));
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+    loop {
+        interval.tick().await;
+        match index.commit_if_pending() {
+            Ok(true) => tracing::debug!("committed pending mail index documents"),
+            Ok(false) => {}
+            Err(error) => tracing::warn!(%error, "could not commit pending mail index documents"),
+        }
+    }
 }

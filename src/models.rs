@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MailMessage {
+    #[serde(default)]
+    pub message_key: String,
+    #[serde(default)]
+    pub sequence: u64,
     pub message_id: String,
     pub date_ns: i64,
     pub from: String,
@@ -30,6 +34,8 @@ impl MailMessage {
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct SearchHit {
     pub score: f32,
+    pub message_key: String,
+    pub sequence: u64,
     pub message_id: String,
     pub date_ns: i64,
     pub from: String,
@@ -44,6 +50,23 @@ pub struct SearchResponse {
     pub fuzzy: bool,
     pub count: usize,
     pub hits: Vec<SearchHit>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct StoredMailMessage {
+    pub message: MailMessage,
+    pub attachments: Vec<AttachmentMetadata>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct AttachmentMetadata {
+    pub id: String,
+    pub index: u32,
+    pub filename: String,
+    pub content_type: String,
+    pub content_id: String,
+    pub size: u64,
+    pub checksum: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

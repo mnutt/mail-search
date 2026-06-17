@@ -33,6 +33,8 @@ struct Inner {
 
 #[derive(Debug, Copy, Clone)]
 struct Fields {
+    message_key: Field,
+    sequence: Field,
     message_id: Field,
     date_ns: Field,
     from: Field,
@@ -86,8 +88,15 @@ impl MailIndex {
         let fields = self.inner.fields;
         let body = message.searchable_body();
         let to = message.to.join(" ");
+        let dedupe_term = if message.message_key.trim().is_empty() {
+            Term::from_field_text(fields.message_id, &message.message_id)
+        } else {
+            Term::from_field_text(fields.message_key, &message.message_key)
+        };
 
         let document = doc!(
+            fields.message_key => message.message_key.as_str(),
+            fields.sequence => message.sequence,
             fields.message_id => message.message_id.as_str(),
             fields.date_ns => message.date_ns as u64,
             fields.from => message.from.as_str(),
@@ -102,6 +111,7 @@ impl MailIndex {
             .writer
             .lock()
             .map_err(|_| anyhow!("index writer lock poisoned"))?;
+        writer.delete_term(dedupe_term);
         writer.add_document(document)?;
         let pending = self.inner.pending_docs.fetch_add(1, Ordering::Relaxed) + 1;
         if pending >= 2_000 {
@@ -119,10 +129,21 @@ impl MailIndex {
         self.commit_locked(&mut writer)
     }
 
-    pub fn search(&self, raw_query: &str, fuzzy: bool, limit: usize) -> Result<SearchResponse> {
-        if self.inner.pending_docs.load(Ordering::Relaxed) > 0 {
-            self.commit()?;
+    pub fn commit_if_pending(&self) -> Result<bool> {
+        let mut writer = self
+            .inner
+            .writer
+            .lock()
+            .map_err(|_| anyhow!("index writer lock poisoned"))?;
+        if self.inner.pending_docs.load(Ordering::Relaxed) == 0 {
+            return Ok(false);
         }
+        self.commit_locked(&mut writer)?;
+        Ok(true)
+    }
+
+    pub fn search(&self, raw_query: &str, fuzzy: bool, limit: usize) -> Result<SearchResponse> {
+        self.commit_if_pending()?;
 
         let query: Box<dyn Query> = if fuzzy {
             self.fuzzy_query(raw_query)
@@ -207,6 +228,8 @@ impl MailIndex {
 
 fn schema() -> Schema {
     let mut builder = Schema::builder();
+    builder.add_text_field("message_key", STRING | STORED);
+    builder.add_u64_field("sequence", INDEXED | STORED | FAST);
     builder.add_text_field("message_id", STRING | STORED);
     builder.add_u64_field("date_ns", INDEXED | STORED | FAST);
     builder.add_text_field("from", TEXT | STORED);
@@ -220,6 +243,8 @@ fn schema() -> Schema {
 impl Fields {
     fn from_schema(schema: Schema) -> Result<Self> {
         Ok(Self {
+            message_key: schema.get_field("message_key")?,
+            sequence: schema.get_field("sequence")?,
             message_id: schema.get_field("message_id")?,
             date_ns: schema.get_field("date_ns")?,
             from: schema.get_field("from")?,
@@ -244,6 +269,8 @@ fn query_terms(raw_query: &str) -> Vec<String> {
 
 fn hit_from_json(score: f32, json: &str) -> SearchHit {
     let value: Value = serde_json::from_str(json).unwrap_or(Value::Null);
+    let message_key = first_text(&value, "message_key");
+    let sequence = first_u64(&value, "sequence");
     let message_id = first_text(&value, "message_id");
     let date_ns = first_u64(&value, "date_ns") as i64;
     let from = first_text(&value, "from");
@@ -252,6 +279,8 @@ fn hit_from_json(score: f32, json: &str) -> SearchHit {
 
     SearchHit {
         score,
+        message_key,
+        sequence,
         message_id,
         date_ns,
         from,
@@ -310,6 +339,8 @@ mod tests {
         let index = MailIndex::open(&path).unwrap();
         index
             .add_message(&MailMessage {
+                message_key: "attachment-only".to_string(),
+                sequence: 1,
                 message_id: "attachment-only".to_string(),
                 date_ns: 1,
                 from: "alice@example.test".to_string(),
@@ -328,6 +359,52 @@ mod tests {
         let response = index.search("needlefromattachment", false, 10).unwrap();
         assert_eq!(response.count, 1);
         assert_eq!(response.hits[0].message_id, "attachment-only");
+
+        drop(index);
+        let _ = std::fs::remove_dir_all(path);
+    }
+
+    #[test]
+    fn adding_same_message_id_replaces_previous_document() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "mail-search-replace-test-{}-{nanos}",
+            std::process::id()
+        ));
+
+        let index = MailIndex::open(&path).unwrap();
+        let mut message = MailMessage {
+            message_key: "same-message-key".to_string(),
+            sequence: 1,
+            message_id: "same-message".to_string(),
+            date_ns: 1,
+            from: "alice@example.test".to_string(),
+            to: vec!["bob@example.test".to_string()],
+            cc: Vec::new(),
+            bcc: Vec::new(),
+            reply_to: String::new(),
+            subject: "oldunique".to_string(),
+            text: "first body".to_string(),
+            html: String::new(),
+            attachments_text: String::new(),
+            attachment_count: 0,
+        };
+
+        index.add_message(&message).unwrap();
+        message.subject = "newunique".to_string();
+        message.text = "second body".to_string();
+        index.add_message(&message).unwrap();
+
+        let old_response = index.search("oldunique", false, 10).unwrap();
+        let new_response = index.search("newunique", false, 10).unwrap();
+
+        assert_eq!(old_response.count, 0);
+        assert_eq!(new_response.count, 1);
+        assert_eq!(new_response.hits[0].message_id, "same-message");
+        assert_eq!(new_response.hits[0].message_key, "same-message-key");
 
         drop(index);
         let _ = std::fs::remove_dir_all(path);
